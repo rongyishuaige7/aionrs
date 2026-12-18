@@ -118,6 +118,8 @@ async fn try_ripgrep(
     case_insensitive: bool,
 ) -> Result<ToolResult, std::io::Error> {
     let mut cmd = Command::new("rg");
+    // A stopped turn drops this future; take the search down with it.
+    cmd.kill_on_drop(true);
     cmd.arg(pattern).arg(path).arg("-n");
 
     if let Some(g) = glob_pattern {
@@ -173,6 +175,7 @@ async fn try_grep(pattern: &str, path: &str, case_insensitive: bool) -> ToolResu
         }
         c
     };
+    cmd.kill_on_drop(true);
 
     match cmd.output().await {
         Ok(output) => {

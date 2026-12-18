@@ -105,18 +105,24 @@ impl AgentSpawner {
     }
 
     /// Spawn multiple sub-agents in parallel.
+    ///
+    /// The sub-agents live only as long as this future: when the parent's turn
+    /// is stopped and the future is dropped, every sub-agent still running is
+    /// aborted instead of carrying on with model calls and auto-approved tools.
     pub async fn spawn_parallel(&self, sub_configs: Vec<SubAgentConfig>) -> Vec<SubAgentResult> {
-        let futures: Vec<_> = sub_configs
-            .into_iter()
-            .map(|config| {
-                let spawner = self.clone_for_spawn();
-                tokio::spawn(async move { spawner.spawn_one(config).await })
-            })
-            .collect();
+        let mut tasks = AbortOnDrop(
+            sub_configs
+                .into_iter()
+                .map(|config| {
+                    let spawner = self.clone_for_spawn();
+                    tokio::spawn(async move { spawner.spawn_one(config).await })
+                })
+                .collect(),
+        );
 
         let mut results = Vec::new();
-        for future in futures {
-            match future.await {
+        for task in tasks.0.iter_mut() {
+            match task.await {
                 Ok(result) => results.push(result),
                 Err(e) => results.push(SubAgentResult {
                     name: "unknown".to_string(),
@@ -185,6 +191,18 @@ impl Spawner for AgentSpawner {
                 turns: 0,
                 is_error: true,
             },
+        }
+    }
+}
+
+/// Sub-agent tasks that are aborted when their parent stops waiting for them.
+/// A finished task ignores the abort.
+pub(crate) struct AbortOnDrop(Vec<tokio::task::JoinHandle<SubAgentResult>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
         }
     }
 }

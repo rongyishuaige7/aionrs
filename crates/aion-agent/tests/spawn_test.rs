@@ -1,6 +1,8 @@
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use aion_agent::spawner::{AgentSpawner, SubAgentConfig};
 use aion_agent::tool_policy::ToolPolicy;
@@ -30,6 +32,29 @@ impl LlmProvider for ToolRecordingProvider {
         })
         .unwrap();
         Ok(rx)
+    }
+}
+
+/// Never answers; counts the requests it got and the ones abandoned.
+struct HangingProvider {
+    started: Arc<AtomicUsize>,
+    abandoned: Arc<AtomicUsize>,
+}
+
+struct CountOnDrop(Arc<AtomicUsize>);
+
+impl Drop for CountOnDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl LlmProvider for HangingProvider {
+    async fn stream(&self, _request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+        let _abandoned = CountOnDrop(Arc::clone(&self.abandoned));
+        self.started.fetch_add(1, Ordering::SeqCst);
+        std::future::pending().await
     }
 }
 
@@ -205,4 +230,34 @@ async fn test_spawn_agent_error_captured() {
         "expected error message to contain 'error', got: {}",
         result.text
     );
+}
+
+/// Stopping the parent's turn drops the Spawn future; the sub-agents it
+/// started must stop with it rather than run on detached.
+#[tokio::test]
+async fn dropping_spawn_parallel_aborts_its_sub_agents() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let abandoned = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(HangingProvider {
+        started: Arc::clone(&started),
+        abandoned: Arc::clone(&abandoned),
+    });
+    let spawner = AgentSpawner::new(provider, test_config(), std::env::temp_dir(), ToolPolicy::Unrestricted);
+
+    let run = spawner.spawn_parallel(vec![make_sub_config("hang-a"), make_sub_config("hang-b")]);
+    let waited = tokio::time::timeout(Duration::from_millis(300), run).await;
+    assert!(waited.is_err(), "hanging sub-agents cannot finish");
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        2,
+        "both sub-agents should have reached the provider"
+    );
+
+    for _ in 0..100 {
+        if abandoned.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(abandoned.load(Ordering::SeqCst), 2, "both sub-agents should be aborted");
 }
