@@ -36,6 +36,8 @@ pub struct CompactResult {
     pub messages_summarized: usize,
     /// Best-known context token count before compaction.
     pub pre_compact_tokens: u64,
+    /// Tokens spent by the summary call itself.
+    pub usage: TokenUsage,
 }
 
 /// Errors specific to autocompact.
@@ -108,7 +110,7 @@ pub async fn autocompact(
 
     let mut ptl_attempts = 0u32;
 
-    let summary_text = loop {
+    let (summary_text, usage) = loop {
         let request = LlmRequest {
             model: model.to_string(),
             system: COMPACT_SYSTEM_PROMPT.to_string(),
@@ -121,7 +123,7 @@ pub async fn autocompact(
 
         match provider.stream(&request).await {
             Ok(rx) => match collect_stream_text(rx).await {
-                Ok((text, _usage)) => break text,
+                Ok((text, usage)) => break (text, usage),
                 Err(e) => {
                     state.record_failure();
                     return Err(e);
@@ -188,6 +190,7 @@ pub async fn autocompact(
         messages: vec![boundary_msg, summary_msg],
         messages_summarized,
         pre_compact_tokens,
+        usage,
     })
 }
 

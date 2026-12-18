@@ -14,6 +14,7 @@ mod tests {
         assert_eq!(cfg.max_failures, 3);
         assert_eq!(cfg.micro_keep_recent, 5);
         assert_eq!(cfg.micro_gap_seconds, 3600);
+        assert_eq!(cfg.micro_count_min_context_pct, 50);
         assert!(cfg.enabled);
         assert_eq!(cfg.autocompact_threshold_pct, None);
         assert_eq!(
@@ -32,6 +33,7 @@ emergency_buffer = 2000
 max_failures = 5
 micro_keep_recent = 3
 micro_gap_seconds = 1800
+micro_count_min_context_pct = 70
 compactable_tools = ["Read", "ExecCommand"]
 enabled = false
 "#;
@@ -43,6 +45,7 @@ enabled = false
         assert_eq!(cfg.max_failures, 5);
         assert_eq!(cfg.micro_keep_recent, 3);
         assert_eq!(cfg.micro_gap_seconds, 1800);
+        assert_eq!(cfg.micro_count_min_context_pct, 70);
         assert_eq!(cfg.compactable_tools, vec!["Read", "ExecCommand"]);
         assert!(!cfg.enabled);
     }

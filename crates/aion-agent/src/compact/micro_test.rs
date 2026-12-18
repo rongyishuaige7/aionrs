@@ -84,6 +84,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_cleared_result_returns_false() {
+        let tool_names: HashMap<String, String> = [("t1".into(), "Read".into())].into_iter().collect();
+        let set: HashSet<&str> = ["Read"].into_iter().collect();
+        let block = tool_result_block("t1", LEGACY_CLEARED_TOOL_RESULT);
+        assert!(!is_compactable_and_live(&block, &tool_names, &set));
+    }
+
+    #[test]
+    fn context_gate_uses_share_of_effective_window() {
+        let config = CompactConfig {
+            context_window: 200_000,
+            output_reserve: 20_000,
+            micro_count_min_context_pct: 50,
+            ..default_config()
+        };
+        assert!(!context_is_filling(&config, 89_999));
+        assert!(context_is_filling(&config, 90_000));
+
+        let always = CompactConfig {
+            micro_count_min_context_pct: 0,
+            ..config
+        };
+        assert!(context_is_filling(&always, 0));
+    }
+
+    #[test]
     fn already_cleared_result_returns_false() {
         let tool_names: HashMap<String, String> = [("t1".into(), "Read".into())].into_iter().collect();
         let set: HashSet<&str> = ["Read"].into_iter().collect();
@@ -207,6 +233,7 @@ mod tests {
             msgs.push(assistant_msg(vec![tool_use_block(&id, "Read")]));
             msgs.push(user_msg(vec![tool_result_block(&id, &format!("data-{i}"))]));
         }
+        msgs.push(assistant_msg(vec![text_block("done")]));
         let config = CompactConfig {
             micro_keep_recent: 2,
             ..default_config()
@@ -258,6 +285,7 @@ mod tests {
             user_msg(vec![tool_result_block("t2", "skill-output")]),
             assistant_msg(vec![tool_use_block("t3", "ExecCommand")]),
             user_msg(vec![tool_result_block("t3", "bash-output")]),
+            assistant_msg(vec![text_block("done")]),
         ];
         // compactable_tools does NOT include Skill.
         let config = CompactConfig {
@@ -338,6 +366,7 @@ mod tests {
             user_msg(vec![tool_result_block("t1", &long_content)]),
             assistant_msg(vec![tool_use_block("t2", "Read")]),
             user_msg(vec![tool_result_block("t2", "keep")]),
+            assistant_msg(vec![text_block("done")]),
         ];
         let config = CompactConfig {
             micro_keep_recent: 1,
@@ -359,7 +388,7 @@ mod tests {
             micro_gap_seconds: 3600,
             ..default_config()
         };
-        assert!(!should_microcompact(&msgs, &config));
+        assert!(!should_microcompact(&msgs, &config, u64::MAX));
     }
 
     #[test]
@@ -370,6 +399,7 @@ mod tests {
             user_msg(vec![tool_result_block("t1", "data-1")]),
             assistant_msg(vec![tool_use_block("t2", "Read")]),
             user_msg(vec![tool_result_block("t2", "data-2")]),
+            assistant_msg(vec![text_block("done")]),
         ];
         let config = CompactConfig {
             micro_keep_recent: 0,

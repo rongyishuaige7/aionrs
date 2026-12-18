@@ -38,6 +38,13 @@ pub struct CompactConfig {
     #[serde(default = "default_micro_gap_seconds")]
     pub micro_gap_seconds: u64,
 
+    /// Microcompact: the count trigger fires only once the context fills this
+    /// share (percent) of the effective window (`context_window -
+    /// output_reserve`). Below it, old tool results cost little to keep and
+    /// clearing them only makes the model fetch them again.
+    #[serde(default = "default_micro_count_min_context_pct")]
+    pub micro_count_min_context_pct: u8,
+
     /// Tool names whose results are eligible for microcompact content clearing.
     #[serde(default = "default_compactable_tools")]
     pub compactable_tools: Vec<String>,
@@ -77,6 +84,7 @@ impl Default for CompactConfig {
             max_failures: default_max_failures(),
             micro_keep_recent: default_micro_keep_recent(),
             micro_gap_seconds: default_micro_gap_seconds(),
+            micro_count_min_context_pct: default_micro_count_min_context_pct(),
             compactable_tools: default_compactable_tools(),
             autocompact_threshold_pct: None,
             enabled: default_true(),
@@ -109,6 +117,9 @@ fn default_micro_keep_recent() -> usize {
 }
 fn default_micro_gap_seconds() -> u64 {
     3600
+}
+fn default_micro_count_min_context_pct() -> u8 {
+    50
 }
 fn default_compactable_tools() -> Vec<String> {
     vec![

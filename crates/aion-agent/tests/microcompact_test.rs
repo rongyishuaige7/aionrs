@@ -12,6 +12,9 @@ use serde_json::json;
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
+/// Context usage well past `micro_count_min_context_pct` of the default window.
+const FULL_CONTEXT: u64 = 150_000;
+
 fn tool_use(id: &str, name: &str) -> ContentBlock {
     ContentBlock::ToolUse {
         id: id.into(),
@@ -78,6 +81,7 @@ fn tc_2_3_01_basic_clearing() {
         msgs.push(assistant(vec![tool_use(id, name)]));
         msgs.push(user(vec![tool_result(id, &format!("output-{id}"))]));
     }
+    msgs.push(assistant(vec![text("done")]));
 
     let config = CompactConfig {
         micro_keep_recent: 3,
@@ -146,6 +150,7 @@ fn tc_2_3_03_only_compactable_tools_cleared() {
         user(vec![tool_result("t3", "skill-output")]),
         assistant(vec![tool_use("t4", "Read")]),
         user(vec![tool_result("t4", "read-output-2")]),
+        assistant(vec![text("done")]),
     ];
 
     // compactable_tools does NOT include "Skill".
@@ -175,7 +180,7 @@ fn tc_2_3_04_time_trigger_exceeds_threshold() {
         micro_gap_seconds: 3600,
         ..Default::default()
     };
-    assert!(should_microcompact(&msgs, &config));
+    assert!(should_microcompact(&msgs, &config, 0));
 }
 
 // ── TC-2.3-05: Time trigger — within threshold ─────────────────────────────
@@ -188,7 +193,7 @@ fn tc_2_3_05_time_trigger_within_threshold() {
         micro_gap_seconds: 3600,
         ..Default::default()
     };
-    assert!(!should_microcompact(&msgs, &config));
+    assert!(!should_microcompact(&msgs, &config, 0));
 }
 
 // ── TC-2.3-06: Count trigger ────────────────────────────────────────────────
@@ -207,7 +212,9 @@ fn tc_2_3_06_count_trigger() {
         micro_keep_recent: 5,
         ..Default::default()
     };
-    assert!(should_microcompact(&msgs, &config));
+    assert!(should_microcompact(&msgs, &config, FULL_CONTEXT));
+    // The count trigger waits until the context is filling up.
+    assert!(!should_microcompact(&msgs, &config, 10_000));
 }
 
 // ── TC-2.3-07: No timestamp — time check skipped ───────────────────────────
@@ -229,7 +236,7 @@ fn tc_2_3_07_no_timestamp_skips_time_check() {
     };
     // No timestamp → time trigger skipped.
     // 2 results ≤ 5*2=10 → count trigger false.
-    assert!(!should_microcompact(&msgs, &config));
+    assert!(!should_microcompact(&msgs, &config, FULL_CONTEXT));
 }
 
 // ── TC-2.3-08: Token estimation after clearing ──────────────────────────────
@@ -247,6 +254,7 @@ fn tc_2_3_08_token_estimation() {
         user(vec![tool_result("b", &content_b)]),
         assistant(vec![tool_use("c", "Grep")]),
         user(vec![tool_result("c", &content_c)]),
+        assistant(vec![text("done")]),
     ];
     let config = CompactConfig {
         micro_keep_recent: 1,
@@ -333,4 +341,68 @@ fn tc_2_3_11_message_order_preserved() {
         ContentBlock::Text { text } => assert_eq!(text, "please continue"),
         _ => panic!("expected Text"),
     }
+}
+
+// ── Results the model has not seen yet are never cleared ───────────────────
+
+#[test]
+fn unseen_results_are_kept() {
+    // The model answered t1 and t2, then asked for three files at once.
+    // Clearing runs before it sees t3..t5, so those must stay intact even
+    // though they exceed the keep budget.
+    let mut msgs = vec![
+        assistant(vec![tool_use("t1", "Read")]),
+        user(vec![tool_result("t1", "data-1")]),
+        assistant(vec![tool_use("t2", "Read")]),
+        user(vec![tool_result("t2", "data-2")]),
+        assistant(vec![
+            tool_use("t3", "Read"),
+            tool_use("t4", "Read"),
+            tool_use("t5", "Read"),
+        ]),
+        user(vec![
+            tool_result("t3", "data-3"),
+            tool_result("t4", "data-4"),
+            tool_result("t5", "data-5"),
+        ]),
+    ];
+    let config = CompactConfig {
+        micro_keep_recent: 1,
+        ..Default::default()
+    };
+
+    let result = microcompact(&mut msgs, &config);
+    assert_eq!(result.cleared_count, 1);
+    assert_eq!(get_tool_result_content(&msgs[1], 0), CLEARED_TOOL_RESULT);
+    assert_eq!(get_tool_result_content(&msgs[3], 0), "data-2");
+    for (block, expected) in ["data-3", "data-4", "data-5"].iter().enumerate() {
+        assert_eq!(get_tool_result_content(&msgs[5], block), *expected);
+    }
+}
+
+#[test]
+fn nothing_is_cleared_before_the_model_answers() {
+    let mut msgs = vec![user(vec![tool_result("t1", "data-1"), tool_result("t2", "data-2")])];
+    let config = CompactConfig {
+        micro_keep_recent: 1,
+        ..Default::default()
+    };
+    assert_eq!(microcompact(&mut msgs, &config).cleared_count, 0);
+}
+
+#[test]
+fn legacy_placeholder_is_not_cleared_again() {
+    let mut msgs = vec![
+        assistant(vec![tool_use("t1", "Read")]),
+        user(vec![tool_result("t1", "[Tool result cleared]")]),
+        assistant(vec![tool_use("t2", "Read")]),
+        user(vec![tool_result("t2", "live-data")]),
+        assistant(vec![text("done")]),
+    ];
+    let config = CompactConfig {
+        micro_keep_recent: 1,
+        ..Default::default()
+    };
+    assert_eq!(microcompact(&mut msgs, &config).cleared_count, 0);
+    assert_eq!(get_tool_result_content(&msgs[1], 0), "[Tool result cleared]");
 }

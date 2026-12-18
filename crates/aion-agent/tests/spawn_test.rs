@@ -4,9 +4,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aion_agent::engine::AgentEngine;
+use aion_agent::output::terminal::TerminalSink;
 use aion_agent::spawner::{AgentSpawner, SubAgentConfig};
 use aion_agent::tool_policy::ToolPolicy;
 use aion_providers::{LlmProvider, ProviderError};
+use aion_tools::registry::ToolRegistry;
 use aion_types::llm::{LlmEvent, LlmRequest};
 use aion_types::message::{StopReason, TokenUsage};
 use async_trait::async_trait;
@@ -56,6 +59,49 @@ impl LlmProvider for HangingProvider {
         self.started.fetch_add(1, Ordering::SeqCst);
         std::future::pending().await
     }
+}
+
+/// Answers the first request with a tool call, then never answers again.
+struct ToolThenHangProvider {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl LlmProvider for ToolThenHangProvider {
+    async fn stream(&self, _request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            std::future::pending::<()>().await;
+        }
+        let (tx, rx) = mpsc::channel(4);
+        tx.try_send(LlmEvent::ToolUse {
+            id: "t1".to_string(),
+            name: "Read".to_string(),
+            input: serde_json::json!({ "file_path": "/nonexistent/aionrs-spawn-test" }),
+            extra: None,
+        })
+        .unwrap();
+        tx.try_send(LlmEvent::Done {
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage {
+                input_tokens: 80,
+                output_tokens: 30,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        Ok(rx)
+    }
+}
+
+/// A parent engine whose own model is never called in these tests.
+fn parent_engine() -> AgentEngine {
+    AgentEngine::new_with_provider(
+        Arc::new(MockLlmProvider::with_text_response("unused")),
+        test_config(),
+        ToolRegistry::new(),
+        Arc::new(TerminalSink::new(true)),
+        std::env::temp_dir(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -260,4 +306,43 @@ async fn dropping_spawn_parallel_aborts_its_sub_agents() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(abandoned.load(Ordering::SeqCst), 2, "both sub-agents should be aborted");
+}
+
+/// Usage of a sub-agent that finishes is folded into its parent's totals once.
+#[tokio::test]
+async fn finished_sub_agent_usage_reaches_the_parent() {
+    let provider = Arc::new(MockLlmProvider::with_text_response("done"));
+    let spawner = AgentSpawner::new(provider, test_config(), std::env::temp_dir(), ToolPolicy::Unrestricted);
+    let mut parent = parent_engine();
+    parent.set_sub_agent_usage(spawner.usage());
+
+    let result = spawner.spawn_one(make_sub_config("counted")).await;
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.usage.input_tokens, 100);
+    assert_eq!(parent.total_usage().input_tokens, 100);
+    assert_eq!(parent.total_usage().output_tokens, 50, "folding must not count twice");
+}
+
+/// A sub-agent stuck on the model is stopped at its time limit, and the
+/// tokens it had already spent still reach the parent.
+#[tokio::test]
+async fn stuck_sub_agent_stops_at_its_time_limit_and_keeps_its_usage() {
+    let provider = Arc::new(ToolThenHangProvider {
+        calls: AtomicUsize::new(0),
+    });
+    let spawner = AgentSpawner::new(provider, test_config(), std::env::temp_dir(), ToolPolicy::Unrestricted)
+        .with_time_limit(Duration::from_millis(500));
+    let mut parent = parent_engine();
+    parent.set_sub_agent_usage(spawner.usage());
+
+    let results = spawner.spawn_parallel(vec![make_sub_config("stuck")]).await;
+
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_error);
+    assert!(results[0].text.contains("was stopped after"), "{}", results[0].text);
+    assert_eq!(results[0].usage.input_tokens, 80);
+    let total = parent.total_usage();
+    assert_eq!(total.input_tokens, 80);
+    assert_eq!(total.output_tokens, 30);
 }

@@ -21,6 +21,7 @@ use crate::output::OutputSink;
 use crate::plan::prompt::plan_mode_instructions;
 use crate::plan::state::PlanState;
 use crate::session::{Session, SessionManager};
+use crate::spawner::{SubAgentUsage, accumulate_usage};
 use crate::stream::StreamOutcome;
 use crate::tool_call::{
     DEFAULT_MAX_TOOL_CALL_FAILURE, DEFAULT_MAX_TOOL_CALL_MALFORMED, ToolCallFailureFingerprint,
@@ -85,6 +86,11 @@ pub struct AgentEngine {
     messages: Vec<Message>,
     /// Cumulative token usage across the active session/run.
     total_usage: TokenUsage,
+    /// Usage of sub-agents this engine spawned, folded into `total_usage`.
+    sub_agent_usage: Option<SubAgentUsage>,
+    /// Set on sub-agents: their parent's tally, which also receives every
+    /// model call of this engine as it finishes.
+    usage_report: Option<SubAgentUsage>,
     /// Output message ID for the currently streaming run.
     msg_id: String,
     /// Turn id for the NEXT run, supplied by the host (e.g. AionCore passes
@@ -207,6 +213,8 @@ impl AgentEngine {
             reasoning_effort: None,
             messages: Vec::new(),
             total_usage: TokenUsage::default(),
+            sub_agent_usage: None,
+            usage_report: None,
             msg_id: String::new(),
             pending_turn_id: None,
             current_turn_id: None,
@@ -304,6 +312,8 @@ impl AgentEngine {
             reasoning_effort: None,
             messages: session.messages.clone(),
             total_usage: session.total_usage.clone(),
+            sub_agent_usage: None,
+            usage_report: None,
             msg_id: String::new(),
             pending_turn_id: None,
             current_turn_id: None,
@@ -522,7 +532,7 @@ impl AgentEngine {
                 return Ok(AgentResult {
                     text: String::new(),
                     stop_reason: StopReason::MaxTurns,
-                    usage: self.total_usage.clone(),
+                    usage: self.total_usage(),
                     turns: guards.counted_turns(),
                 });
             }
@@ -544,7 +554,7 @@ impl AgentEngine {
                     return Ok(AgentResult {
                         text: outcome.assistant_text,
                         stop_reason: outcome.stop_reason,
-                        usage: self.total_usage.clone(),
+                        usage: self.total_usage(),
                         turns: guards.counted_turns(),
                     });
                 }
@@ -915,7 +925,7 @@ impl AgentEngine {
             return Ok(AgentResult {
                 text: combined_text,
                 stop_reason: StopReason::EndTurn,
-                usage: self.total_usage.clone(),
+                usage: self.total_usage(),
                 turns: counted_turns,
             });
         }
@@ -947,7 +957,7 @@ impl AgentEngine {
         Ok(AgentResult {
             text: fallback_text,
             stop_reason: fallback_stop_reason,
-            usage: self.total_usage.clone(),
+            usage: self.total_usage(),
             turns: counted_turns,
         })
     }
@@ -1025,13 +1035,43 @@ impl AgentEngine {
         })
     }
 
+    /// Cumulative token usage of this session, including every sub-agent it
+    /// spawned (also those stopped before they finished).
+    pub fn total_usage(&mut self) -> TokenUsage {
+        self.absorb_sub_agent_usage();
+        self.total_usage.clone()
+    }
+
+    /// Fold sub-agent usage into this engine's totals; see [`SubAgentUsage`].
+    pub fn set_sub_agent_usage(&mut self, usage: SubAgentUsage) {
+        self.sub_agent_usage = Some(usage);
+    }
+
+    /// Make this engine a sub-agent that reports its usage to `usage`.
+    pub(crate) fn set_usage_report(&mut self, usage: SubAgentUsage) {
+        self.usage_report = Some(usage);
+    }
+
+    /// Count tokens spent by a model call of this engine.
+    fn count_usage(&mut self, usage: &TokenUsage) {
+        accumulate_usage(&mut self.total_usage, usage);
+        if let Some(report) = &self.usage_report {
+            report.add(usage);
+        }
+    }
+
+    fn absorb_sub_agent_usage(&mut self) {
+        if let Some(tally) = &self.sub_agent_usage {
+            let usage = tally.take();
+            accumulate_usage(&mut self.total_usage, &usage);
+        }
+    }
+
     /// Fold one turn's token usage into the running totals and replace the
     /// best-known context size with the provider's exact turn total.
     fn record_turn_usage(&mut self, turn_usage: &TokenUsage) -> bool {
-        self.total_usage.input_tokens += turn_usage.input_tokens;
-        self.total_usage.output_tokens += turn_usage.output_tokens;
-        self.total_usage.cache_creation_tokens += turn_usage.cache_creation_tokens;
-        self.total_usage.cache_read_tokens += turn_usage.cache_read_tokens;
+        self.count_usage(turn_usage);
+        self.absorb_sub_agent_usage();
 
         let context_usage = turn_usage.input_tokens.saturating_add(turn_usage.output_tokens);
         if context_usage == 0 {
@@ -1129,7 +1169,11 @@ impl AgentEngine {
     /// because the context has been significantly reduced.
     async fn run_compaction(&mut self) -> Result<(), AgentError> {
         // 1. Microcompact (lightweight, no LLM call)
-        if should_microcompact(&self.messages, &self.compact_config) {
+        if should_microcompact(
+            &self.messages,
+            &self.compact_config,
+            self.compact_state.last_input_tokens,
+        ) {
             let result = microcompact(&mut self.messages, &self.compact_config);
             if result.cleared_count > 0 {
                 self.output.emit_info(&format!(
@@ -1176,6 +1220,7 @@ impl AgentEngine {
             .await
             {
                 Ok(result) => {
+                    self.count_usage(&result.usage);
                     self.output.emit_info(&format!(
                         "Autocompact: summarized {} messages ({} tokens → compact)",
                         result.messages_summarized, result.pre_compact_tokens
@@ -1510,6 +1555,7 @@ impl AgentEngine {
     }
 
     fn save_session(&mut self) {
+        self.absorb_sub_agent_usage();
         if let (Some(mgr), Some(session)) = (&self.session_manager, &mut self.current_session) {
             session.messages = self.messages.clone();
             session.total_usage = self.total_usage.clone();

@@ -33,7 +33,7 @@ use crate::plan::tools::{EnterPlanModeTool, ExitPlanModeTool};
 use crate::session::Session;
 use crate::skill_tool::SkillTool;
 use crate::spawn_tool::SpawnTool;
-use crate::spawner::AgentSpawner;
+use crate::spawner::{AgentSpawner, SubAgentUsage};
 use crate::tool_policy::ToolPolicy;
 
 /// Result of bootstrapping an agent engine with all features initialized.
@@ -160,7 +160,7 @@ impl AgentBootstrap {
         let skills = self.load_skills(&environment.workspace, mcp.manager.as_deref()).await;
         let prompt_usage = self.configure_system_prompt(&environment, &skills);
 
-        self.register_agent_tools(&mut registry, &provider, &environment.workspace, skills);
+        let sub_agent_usage = self.register_agent_tools(&mut registry, &provider, &environment.workspace, skills);
         let plan_active_flag = self.register_plan_tools(&mut registry);
         self.register_tool_search(&mut registry);
 
@@ -172,6 +172,7 @@ impl AgentBootstrap {
             plan_active_flag,
             environment.workspace,
             prompt_usage,
+            sub_agent_usage,
         );
 
         Ok(BootstrapResult {
@@ -324,7 +325,7 @@ impl AgentBootstrap {
         provider: &Arc<dyn LlmProvider>,
         workspace: &Path,
         skills: Vec<SkillMetadata>,
-    ) {
+    ) -> SubAgentUsage {
         let skill_checker = SkillPermissionChecker::new(
             self.config.tools.skills.deny.clone(),
             self.config.tools.skills.allow.clone(),
@@ -343,7 +344,9 @@ impl AgentBootstrap {
             self.runtime_env.clone(),
             self.tool_policy.clone(),
         );
+        let usage = spawner.usage();
         registry.register(Box::new(SpawnTool::new(Arc::new(spawner))));
+        usage
     }
 
     fn register_plan_tools(&self, registry: &mut ToolRegistry) -> Arc<AtomicBool> {
@@ -369,6 +372,7 @@ impl AgentBootstrap {
         plan_active_flag: Arc<AtomicBool>,
         workspace: PathBuf,
         prompt_usage: PromptUsage,
+        sub_agent_usage: SubAgentUsage,
     ) -> AgentEngine {
         let runtime_env = self.runtime_env.clone();
         let mut engine = if let Some(session) = self.resume_session {
@@ -387,6 +391,7 @@ impl AgentBootstrap {
         engine.set_plan_active_flag(plan_active_flag);
         engine.set_tool_policy(self.tool_policy);
         engine.set_prompt_usage(prompt_usage);
+        engine.set_sub_agent_usage(sub_agent_usage);
         engine
     }
 }

@@ -10,8 +10,17 @@ use aion_config::compact::CompactConfig;
 use aion_types::message::{ContentBlock, Message, Role};
 use chrono::Utc;
 
-/// Placeholder that replaces cleared tool result content.
-pub const CLEARED_TOOL_RESULT: &str = "[Tool result cleared]";
+/// Placeholder that replaces cleared tool result content. Only results the
+/// model has already answered to are cleared, so the placeholder can say so.
+pub const CLEARED_TOOL_RESULT: &str = "[Old tool result cleared to save context. You have already seen it; \
+                                       run the tool again only if you need the exact output.]";
+
+/// Placeholder written by earlier versions; histories may still hold it.
+const LEGACY_CLEARED_TOOL_RESULT: &str = "[Tool result cleared]";
+
+fn is_cleared(content: &str) -> bool {
+    content == CLEARED_TOOL_RESULT || content == LEGACY_CLEARED_TOOL_RESULT
+}
 
 /// Statistics returned after a microcompact pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,12 +39,20 @@ pub struct MicrocompactResult {
 /// - **Time**: the most recent assistant message is older than
 ///   `config.micro_gap_seconds`.
 /// - **Count**: total compactable (non-cleared) tool results exceed
-///   `config.micro_keep_recent * 2`.
-pub fn should_microcompact(messages: &[Message], config: &CompactConfig) -> bool {
+///   `config.micro_keep_recent * 2`, and `context_tokens` has reached
+///   `config.micro_count_min_context_pct` of the effective window. A model
+///   that issues many tool calls per round would otherwise lose results
+///   round after round while the context is nowhere near full.
+pub fn should_microcompact(messages: &[Message], config: &CompactConfig, context_tokens: u64) -> bool {
     if !config.enabled {
         return false;
     }
-    time_trigger(messages, config) || count_trigger(messages, config)
+    time_trigger(messages, config) || (context_is_filling(config, context_tokens) && count_trigger(messages, config))
+}
+
+fn context_is_filling(config: &CompactConfig, context_tokens: u64) -> bool {
+    let effective_window = config.context_window.saturating_sub(config.output_reserve) as u64;
+    context_tokens >= effective_window * u64::from(config.micro_count_min_context_pct) / 100
 }
 
 /// Time-based trigger: last assistant timestamp older than gap threshold.
@@ -67,17 +84,24 @@ fn count_trigger(messages: &[Message], config: &CompactConfig) -> bool {
 
 /// Clear old tool result content in-place.
 ///
-/// Keeps the `config.micro_keep_recent` most recent compactable results
-/// (minimum 1) and replaces older ones with [`CLEARED_TOOL_RESULT`].
-/// Already-cleared results are left untouched and do not count toward
-/// the keep budget.
+/// Only results the model has already seen (those before the latest
+/// assistant message) can be cleared: results it has not answered to yet
+/// would come back as placeholders and send it straight back to the same
+/// tools. Of the seen ones, keeps the `config.micro_keep_recent` most recent
+/// compactable results (minimum 1) and replaces older ones with
+/// [`CLEARED_TOOL_RESULT`]. Already-cleared results are left untouched and
+/// do not count toward the keep budget.
 pub fn microcompact(messages: &mut [Message], config: &CompactConfig) -> MicrocompactResult {
     let tool_names = build_tool_name_map(messages);
     let compactable_set: HashSet<&str> = config.compactable_tools.iter().map(String::as_str).collect();
 
     // Collect (message_index, block_index) of all compactable, non-cleared
-    // tool results, in conversation order.
-    let targets = collect_compactable_locations(messages, &tool_names, &compactable_set);
+    // tool results the model has seen, in conversation order.
+    let seen_before = messages.iter().rposition(|m| m.role == Role::Assistant).unwrap_or(0);
+    let targets: Vec<(usize, usize)> = collect_compactable_locations(messages, &tool_names, &compactable_set)
+        .into_iter()
+        .filter(|&(mi, _)| mi < seen_before)
+        .collect();
 
     let keep = config.micro_keep_recent.max(1);
     if targets.len() <= keep {
@@ -167,7 +191,7 @@ fn is_compactable_and_live(
         tool_use_id, content, ..
     } = block
     {
-        if content == CLEARED_TOOL_RESULT {
+        if is_cleared(content) {
             return false;
         }
         if let Some(name) = tool_names.get(tool_use_id) {

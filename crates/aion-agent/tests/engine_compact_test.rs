@@ -543,11 +543,12 @@ async fn tc_2_6_02_micro_before_auto_execution_order() {
         })
         .count();
 
-    // 7 tool results total, keep_recent=3 → 4 cleared by micro
-    // before auto received the messages.
+    // 7 tool results total; the newest (t6) has not been seen by the
+    // model yet, so it is never cleared. Of the 6 seen, keep_recent=3 →
+    // 3 cleared by micro before auto received the messages.
     assert_eq!(
-        cleared_count, 4,
-        "microcompact should have cleared 4 tool results before autocompact ran"
+        cleared_count, 3,
+        "microcompact should have cleared 3 tool results before autocompact ran"
     );
 }
 
@@ -684,6 +685,10 @@ async fn tc_2_6_e2e_02_micro_and_auto_cooperative() {
     // Total turns: 7 tool-use + 1 post-compact text = 8 engine turns,
     // plus 1 internal compact LLM call = 9 provider calls.
     assert_eq!(result.turns, 8);
+
+    // The summary call is billed like any other model call.
+    assert_eq!(result.usage.input_tokens, 6 * 10_000 + 170_000 + 5_000 + 5_000);
+    assert_eq!(result.usage.output_tokens, 8 * 100 + 2_000);
 }
 
 // ── TC-2.6-E2E-03: Circuit breaker after repeated failures ─────────────────

@@ -1010,8 +1010,9 @@ allow_list = ["Read", "Grep", "Glob"]
 # autocompact_buffer = 13000     # buffer below effective window for autocompact trigger
 # emergency_buffer = 3000        # tokens from limit for emergency block
 # max_failures = 3               # consecutive failures before circuit-breaker trips
-# micro_keep_recent = 5          # keep N most recent tool results
+# micro_keep_recent = 5          # keep N most recent tool results the model has seen
 # micro_gap_seconds = 3600       # gap threshold for time-based microcompact
+# micro_count_min_context_pct = 50  # count-based microcompact waits until the context is this full
 # compactable_tools = ["Read", "ExecCommand", "Grep", "Glob", "Write", "Edit"]
 # enabled = true
 

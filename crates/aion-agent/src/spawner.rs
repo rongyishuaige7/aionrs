@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -22,6 +23,38 @@ use crate::tool_policy::ToolPolicy;
 // Re-export from aion-types — single source of truth
 pub use aion_types::spawner::{ForkOverrides, Spawner, SubAgentConfig, SubAgentResult};
 
+/// Longest a sub-agent may run. A sub-agent waiting on a stalled model stream
+/// or a hung tool would otherwise keep its parent's turn open indefinitely.
+pub const SUB_AGENT_TIME_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// Token usage of the sub-agents one parent has spawned.
+///
+/// Sub-agents add every model call as it finishes; the parent engine folds the
+/// tally into its own totals. Usage therefore reaches the parent even when a
+/// sub-agent is stopped or times out before returning a result.
+#[derive(Clone, Default)]
+pub struct SubAgentUsage(Arc<Mutex<TokenUsage>>);
+
+impl SubAgentUsage {
+    pub(crate) fn add(&self, usage: &TokenUsage) {
+        let mut tally = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        accumulate_usage(&mut tally, usage);
+    }
+
+    pub(crate) fn take(&self) -> TokenUsage {
+        let mut tally = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *tally)
+    }
+}
+
+/// Add `usage` to `total`, field by field.
+pub(crate) fn accumulate_usage(total: &mut TokenUsage, usage: &TokenUsage) {
+    total.input_tokens += usage.input_tokens;
+    total.output_tokens += usage.output_tokens;
+    total.cache_creation_tokens += usage.cache_creation_tokens;
+    total.cache_read_tokens += usage.cache_read_tokens;
+}
+
 /// Spawns independent child agents that share the parent's LLM provider.
 ///
 /// Sub-agents use a [`NullSink`] so their streaming output is silently
@@ -37,6 +70,8 @@ pub struct AgentSpawner {
     cwd: PathBuf,
     runtime_env: Vec<(String, String)>,
     tool_policy: ToolPolicy,
+    usage: SubAgentUsage,
+    time_limit: Duration,
 }
 
 impl AgentSpawner {
@@ -57,7 +92,20 @@ impl AgentSpawner {
             cwd,
             runtime_env,
             tool_policy,
+            usage: SubAgentUsage::default(),
+            time_limit: SUB_AGENT_TIME_LIMIT,
         }
+    }
+
+    /// Replace the default [`SUB_AGENT_TIME_LIMIT`].
+    pub fn with_time_limit(mut self, time_limit: Duration) -> Self {
+        self.time_limit = time_limit;
+        self
+    }
+
+    /// Tally the parent engine folds into its totals; see [`SubAgentUsage`].
+    pub fn usage(&self) -> SubAgentUsage {
+        self.usage.clone()
     }
 
     /// Spawn a single sub-agent and wait for result.
@@ -86,22 +134,7 @@ impl AgentSpawner {
         );
         engine.set_tool_policy(child_policy);
 
-        match engine.run(&sub_config.prompt, "").await {
-            Ok(result) => SubAgentResult {
-                name: sub_config.name,
-                text: result.text,
-                usage: result.usage,
-                turns: result.turns,
-                is_error: false,
-            },
-            Err(e) => SubAgentResult {
-                name: sub_config.name,
-                text: format!("Sub-agent error: {}", e),
-                usage: TokenUsage::default(),
-                turns: 0,
-                is_error: true,
-            },
-        }
+        self.run_sub_agent(engine, sub_config).await
     }
 
     /// Spawn multiple sub-agents in parallel.
@@ -143,7 +176,61 @@ impl AgentSpawner {
             cwd: self.cwd.clone(),
             runtime_env: self.runtime_env.clone(),
             tool_policy: self.tool_policy.clone(),
+            usage: self.usage.clone(),
+            time_limit: self.time_limit,
         }
+    }
+
+    /// Run a prepared sub-agent engine within the time limit, reporting its
+    /// usage to the parent's tally as it goes.
+    async fn run_sub_agent(&self, mut engine: AgentEngine, sub_config: SubAgentConfig) -> SubAgentResult {
+        engine.set_usage_report(self.usage.clone());
+        let outcome = tokio::time::timeout(self.time_limit, engine.run(&sub_config.prompt, "")).await;
+        match outcome {
+            Ok(Ok(result)) => SubAgentResult {
+                name: sub_config.name,
+                text: result.text,
+                usage: result.usage,
+                turns: result.turns,
+                is_error: false,
+            },
+            Ok(Err(e)) => SubAgentResult {
+                name: sub_config.name,
+                text: format!("Sub-agent error: {}", e),
+                usage: engine.total_usage(),
+                turns: 0,
+                is_error: true,
+            },
+            Err(_) => {
+                tracing::warn!(
+                    target: "aion_agent",
+                    name = %sub_config.name,
+                    limit_secs = self.time_limit.as_secs(),
+                    "sub-agent stopped at its time limit"
+                );
+                SubAgentResult {
+                    text: format!(
+                        "Sub-agent '{}' was stopped after {} without finishing; its partial work is lost. \
+                         Continue the task yourself or hand out smaller pieces.",
+                        sub_config.name,
+                        describe_duration(self.time_limit)
+                    ),
+                    name: sub_config.name,
+                    usage: engine.total_usage(),
+                    turns: 0,
+                    is_error: true,
+                }
+            }
+        }
+    }
+}
+
+fn describe_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{} minutes", secs / 60)
+    } else {
+        format!("{secs} seconds")
     }
 }
 
@@ -176,22 +263,7 @@ impl Spawner for AgentSpawner {
         engine.set_initial_reasoning_effort(overrides.effort.clone());
         engine.set_tool_policy(child_policy);
 
-        match engine.run(&sub_config.prompt, "").await {
-            Ok(result) => SubAgentResult {
-                name: sub_config.name,
-                text: result.text,
-                usage: result.usage,
-                turns: result.turns,
-                is_error: false,
-            },
-            Err(e) => SubAgentResult {
-                name: sub_config.name,
-                text: format!("Sub-agent error: {}", e),
-                usage: TokenUsage::default(),
-                turns: 0,
-                is_error: true,
-            },
-        }
+        self.run_sub_agent(engine, sub_config).await
     }
 }
 

@@ -54,6 +54,8 @@ mod tests_set_config {
             reasoning_effort: None,
             messages: vec![],
             total_usage: Default::default(),
+            sub_agent_usage: None,
+            usage_report: None,
             msg_id: String::new(),
             pending_turn_id: None,
             current_turn_id: None,
@@ -432,6 +434,8 @@ mod tests_phase6 {
             reasoning_effort: None,
             messages: vec![],
             total_usage: Default::default(),
+            sub_agent_usage: None,
+            usage_report: None,
             msg_id: String::new(),
             pending_turn_id: None,
             current_turn_id: None,
@@ -719,6 +723,8 @@ mod tests_compact {
             reasoning_effort: None,
             messages,
             total_usage: Default::default(),
+            sub_agent_usage: None,
+            usage_report: None,
             msg_id: String::new(),
             pending_turn_id: None,
             current_turn_id: None,
@@ -1169,8 +1175,39 @@ mod tests_compact {
     // -- Microcompact runs when count trigger fires --
 
     #[tokio::test]
+    async fn microcompact_waits_for_context_to_fill() {
+        // 12 tool results exceed the count threshold, but the context is
+        // nearly empty, so nothing is cleared.
+        let mut messages = Vec::new();
+        for i in 0..12 {
+            let id = format!("t{i}");
+            messages.push(tool_use_msg(&id, "Read"));
+            messages.push(tool_result_msg(&id, &format!("data-{i}")));
+        }
+
+        let config = CompactConfig {
+            micro_keep_recent: 3,
+            ..Default::default()
+        };
+        let mut engine = make_compact_engine(config, CompactState::new(), messages);
+        engine.context_state.replace_with_provider_usage(1_000);
+        engine.sync_compact_watermark();
+        engine.run_compaction().await.unwrap();
+
+        let cleared_count = engine
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|b| matches!(b, ContentBlock::ToolResult { content, .. } if content == crate::compact::micro::CLEARED_TOOL_RESULT))
+            .count();
+        assert_eq!(cleared_count, 0);
+        assert_eq!(engine.context_state.microcompact_count, 0);
+    }
+
+    #[tokio::test]
     async fn microcompact_clears_old_results() {
-        // 12 tool results with keep_recent=3 (threshold=6) → should clear 9
+        // 12 tool results with keep_recent=3 (threshold=6). The newest one
+        // has not been seen by the model yet; of the 11 seen, 8 are cleared.
         let mut messages = Vec::new();
         for i in 0..12 {
             let id = format!("t{i}");
@@ -1185,22 +1222,22 @@ mod tests_compact {
         let state = CompactState::new();
 
         let mut engine = make_compact_engine(config, state, messages);
-        engine.context_state.replace_with_provider_usage(1_000);
+        engine.context_state.replace_with_provider_usage(120_000);
         engine.sync_compact_watermark();
         engine.run_compaction().await.unwrap();
 
-        // Last 3 tool results should be preserved
+        // The 3 most recent seen results and the unseen one are preserved
         let cleared_count = engine
             .messages
             .iter()
             .flat_map(|m| &m.content)
-            .filter(|b| matches!(b, ContentBlock::ToolResult { content, .. } if content == "[Tool result cleared]"))
+            .filter(|b| matches!(b, ContentBlock::ToolResult { content, .. } if content == crate::compact::micro::CLEARED_TOOL_RESULT))
             .count();
 
-        assert_eq!(cleared_count, 9);
+        assert_eq!(cleared_count, 8);
         assert_eq!(engine.context_state.microcompact_count, 1);
-        assert_eq!(engine.context_state.context_usage, 1_000);
-        assert_eq!(engine.compact_state.last_input_tokens, 1_000);
+        assert_eq!(engine.context_state.context_usage, 120_000);
+        assert_eq!(engine.compact_state.last_input_tokens, 120_000);
         assert_eq!(engine.context_state.source, ContextUsageSource::LocalProjected);
     }
 
@@ -1244,11 +1281,12 @@ mod tests_compact {
             .filter(|block| {
                 matches!(
                     block,
-                    ContentBlock::ToolResult { content, .. } if content == "[Tool result cleared]"
+                    ContentBlock::ToolResult { content, .. } if content == crate::compact::micro::CLEARED_TOOL_RESULT
                 )
             })
             .count();
-        assert_eq!(cleared_count, 2);
+        // The newest result is unseen; of the 2 seen, keep 1 → 1 cleared.
+        assert_eq!(cleared_count, 1);
         assert_eq!(engine.context_state.microcompact_count, 1);
         assert_eq!(engine.context_state.context_usage, 198_000);
         assert_eq!(engine.compact_state.last_input_tokens, 198_000);
@@ -1314,7 +1352,7 @@ mod tests_compact {
             .messages
             .iter()
             .flat_map(|m| &m.content)
-            .filter(|b| matches!(b, ContentBlock::ToolResult { content, .. } if content == "[Tool result cleared]"))
+            .filter(|b| matches!(b, ContentBlock::ToolResult { content, .. } if content == crate::compact::micro::CLEARED_TOOL_RESULT))
             .count();
 
         assert_eq!(cleared_count, 0, "microcompact should be skipped when disabled");
@@ -1475,6 +1513,8 @@ mod tests_plan_mode {
             reasoning_effort: None,
             messages: vec![],
             total_usage: Default::default(),
+            sub_agent_usage: None,
+            usage_report: None,
             msg_id: String::new(),
             pending_turn_id: None,
             current_turn_id: None,
@@ -1697,6 +1737,8 @@ mod tests_handle_command {
             reasoning_effort: None,
             messages: vec![],
             total_usage: Default::default(),
+            sub_agent_usage: None,
+            usage_report: None,
             msg_id: String::new(),
             pending_turn_id: None,
             current_turn_id: None,
@@ -2723,6 +2765,8 @@ mod tests_tool_policy_enforcement {
             reasoning_effort: None,
             messages: Vec::new(),
             total_usage: Default::default(),
+            sub_agent_usage: None,
+            usage_report: None,
             msg_id: "test-message".to_string(),
             pending_turn_id: None,
             current_turn_id: None,

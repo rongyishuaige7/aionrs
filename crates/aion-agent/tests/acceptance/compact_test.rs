@@ -60,6 +60,13 @@ fn microcompact_clears_old_tool_results() {
             vec![tool_result_block(&id, &format!("content of file {i}"))],
         ));
     }
+    // The model has answered every result, so all of them may be cleared.
+    messages.push(Message::new(
+        Role::Assistant,
+        vec![ContentBlock::Text {
+            text: "done".to_string(),
+        }],
+    ));
 
     let result = microcompact(&mut messages, &config);
 
